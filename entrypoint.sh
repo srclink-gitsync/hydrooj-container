@@ -3,14 +3,6 @@ set -eu
 
 ROOT=/etc/hydro
 
-if [ ! -f "$ROOT/addon.json" ]; then
-    echo '[]' > "$ROOT/addon.json"
-fi
-
-if [ ! -f "$ROOT/config.json" ]; then
-    echo '{"url": "mongodb://host.docker.internal:27017/hydro", "port": "27017", "name": "hydro", "username": "", "password": ""}' > "$ROOT/config.json"
-fi
-
 if [ -f "/root/.hydro/config.json" ]; then
     rm -f "/root/.hydro/config.json"
 fi

@@ -5,31 +5,52 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: srclink/hydrooj
+
 jobs:
-  build-and-push:
-    runs-on: ubuntu-latest
+  build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - base: node:22
             suffix: ""
             scope: debian
             latest: "auto"
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - base: node:22
+            suffix: ""
+            scope: debian
+            latest: "auto"
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
           - base: node:22-alpine
             suffix: "-alpine"
             scope: alpine
             latest: "false"
-    permissions:
-      contents: read
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - base: node:22-alpine
+            suffix: "-alpine"
+            scope: alpine
+            latest: "false"
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+
+    runs-on: ${{ matrix.runner }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-        with:
-          image: tonistiigi/binfmt:qemu-v9.2.2
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -44,30 +65,97 @@ jobs:
         id: ver
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          echo "hydrooj_version=${VERSION}" >> $GITHUB_OUTPUT
+          echo "hydrooj_version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Extract metadata (tags, labels)
+      - name: Extract metadata (labels)
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: srclink/hydrooj
+          images: ${{ env.IMAGE_NAME }}
           flavor: |
             suffix=${{ matrix.suffix }}
             latest=${{ matrix.latest }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            
-      - name: Build and push
+
+      - name: Build and push by digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             BASE_IMAGE=${{ matrix.base }}
             HYDROOJ_VERSION=${{ steps.ver.outputs.hydrooj_version }}
-          cache-from: type=gha,scope=${{ matrix.scope }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.scope }}
+          cache-from: type=gha,scope=${{ matrix.scope }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.scope }}-${{ matrix.arch }}
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.scope }}-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suffix: ""
+            scope: debian
+            latest: "auto"
+          - suffix: "-alpine"
+            scope: alpine
+            latest: "false"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digest-${{ matrix.scope }}-*
+          path: digests
+          merge-multiple: true
+
+      - name: Extract metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          flavor: |
+            suffix=${{ matrix.suffix }}
+            latest=${{ matrix.latest }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Create manifest list and push
+        working-directory: digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "${IMAGE_NAME}@sha256:%s " *)
